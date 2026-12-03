@@ -555,15 +555,20 @@ impl RelayServiceInner {
     async fn remove_relays(&mut self) {
         let mut relays_to_keep: Vec<ServiceRelay> = Vec::new();
         let mut relays_to_remove: Vec<ServiceRelay> = Vec::new();
-        for relay in self.relays.drain(..) {
-            let streamer_exists = self
+        for mut relay in self.relays.drain(..) {
+            let streamer = self
                 .manual_streamers
                 .iter()
                 .chain(self.discovered_streamers.values())
-                .any(|streamer| streamer.url == relay.streamer_url);
-            if streamer_exists
+                .filter(|streamer| streamer.url == relay.streamer_url)
+                .min_by_key(|streamer| {
+                    // Keep the current label while it is still advertised.
+                    (streamer.name != relay.streamer_name, streamer.name.as_str())
+                });
+            if let Some(streamer) = streamer
                 && Self::should_keep_relay(&self.network_interfaces, relay.interface_address)
             {
+                relay.streamer_name.clone_from(&streamer.name);
                 relays_to_keep.push(relay);
             } else {
                 relays_to_remove.push(relay);
@@ -845,44 +850,53 @@ mod runtime_tests {
         )];
         let fullname = format!("Streamer.{MDNS_SERVICE_TYPE}");
         let other = format!("Other.{MDNS_SERVICE_TYPE}");
+        let spare = format!("Spare.{MDNS_SERVICE_TYPE}");
         let old_url = "ws://192.0.2.1:7777";
         let new_url = "ws://192.0.2.2:7777";
-        let streamer = |url: &str| Streamer {
-            name: "Shared display name".into(),
+        let streamer = |name: &str, url: &str| Streamer {
+            name: name.into(),
             url: url.into(),
         };
-        let relay = |url: &str| ServiceRelay {
+        let relay = |name: &str, url: &str| ServiceRelay {
             interface_name: "lo".into(),
             interface_address: address,
-            streamer_name: streamer(url).name,
+            streamer_name: name.into(),
             streamer_url: url.into(),
             relay: Relay::new(),
         };
         service
-            .update_discovered_streamer(fullname.clone(), Some(streamer(old_url)))
+            .update_discovered_streamer(fullname.clone(), Some(streamer("Streamer A", old_url)))
             .await;
         service
-            .update_discovered_streamer(other.clone(), Some(streamer(new_url)))
+            .update_discovered_streamer(other.clone(), Some(streamer("Streamer B", new_url)))
             .await;
-        service.relays.push(relay(old_url));
-        service.relays.push(relay(new_url));
+        service
+            .update_discovered_streamer(spare.clone(), Some(streamer("Streamer C", new_url)))
+            .await;
+        service.relays.push(relay("Streamer A", old_url));
+        service.relays.push(relay("Streamer B", new_url));
 
         service
-            .update_discovered_streamer(fullname.clone(), Some(streamer(new_url)))
+            .update_discovered_streamer(fullname.clone(), Some(streamer("Streamer A", new_url)))
             .await;
-        assert_eq!(service.discovered_streamers.len(), 2);
+        assert_eq!(service.discovered_streamers.len(), 3);
         assert_eq!(service.relays.len(), 1, "the replaced URL was retired");
         assert_eq!(service.relays[0].streamer_url, new_url);
+        assert_eq!(service.relays[0].streamer_name, "Streamer B");
 
         service.update_discovered_streamer(other, None).await;
         assert_eq!(
             service.relays.len(),
             1,
-            "the remaining instance still advertises this URL"
+            "the remaining instances still advertise this URL"
         );
+        assert_eq!(service.relays[0].streamer_name, "Streamer A");
         service
             .update_discovered_streamer(fullname.to_ascii_uppercase(), None)
             .await;
+        assert_eq!(service.relays.len(), 1);
+        assert_eq!(service.relays[0].streamer_name, "Streamer C");
+        service.update_discovered_streamer(spare, None).await;
         assert!(service.discovered_streamers.is_empty());
         assert!(service.relays.is_empty());
     }
