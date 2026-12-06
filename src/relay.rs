@@ -447,6 +447,19 @@ impl RelayInner {
         let local_bind_addr_for_streamer = parse_socket_addr("0.0.0.0")?;
         let local_bind_addr_for_destination = parse_socket_addr(&self.bind_address)?;
 
+        let destination_address = resolve_host(&start_tunnel.address).await?;
+        let destination_address = normalize_destination_ip(IpAddr::from_str(&destination_address)?);
+        if local_bind_addr_for_destination.is_ipv4() && destination_address.is_ipv6() {
+            return Err(format!(
+                "IPv6 destination {} requires an IPv6 bind address (current bind: {})",
+                destination_address, local_bind_addr_for_destination
+            )
+            .into());
+        }
+        let destination_address = SocketAddr::new(destination_address, start_tunnel.port);
+        let send_destination =
+            socket_send_destination(local_bind_addr_for_destination, destination_address);
+
         debug!(
             "Binding streamer socket on: {}, destination socket on: {}",
             local_bind_addr_for_streamer, local_bind_addr_for_destination
@@ -470,24 +483,9 @@ impl RelayInner {
             create_dual_stack_udp_socket(local_bind_addr_for_destination).await?;
 
         let destination_socket = Arc::new(destination_socket);
-        let destination_address = resolve_host(&start_tunnel.address).await?;
-        let destination_address = match IpAddr::from_str(&destination_address)? {
-            IpAddr::V4(v4) => IpAddr::V4(v4),
-            IpAddr::V6(v6) => {
-                // If it’s an IPv4-mapped IPv6 like ::ffff:x.x.x.x, convert to real IPv4
-                if let Some(mapped_v4) = v6.to_ipv4() {
-                    IpAddr::V4(mapped_v4)
-                } else {
-                    // Otherwise, keep it as IPv6
-                    IpAddr::V6(v6)
-                }
-            }
-        };
-
-        let destination_address = SocketAddr::new(destination_address, start_tunnel.port);
         info!("Destination address: {}", destination_address);
 
-        self.start_tunnel(streamer_socket, destination_socket, destination_address);
+        self.start_tunnel(streamer_socket, destination_socket, send_destination);
         Ok(())
     }
 
@@ -888,6 +886,270 @@ mod connection_tests {
         wait_state(&relay, false, false).await;
         relay.stop().await;
     }
+
+    #[test]
+    fn normalize_destination_ip_converts_only_ipv4_mapped_addresses() {
+        assert_eq!(
+            normalize_destination_ip("::ffff:192.0.2.1".parse().unwrap()),
+            "192.0.2.1".parse::<IpAddr>().unwrap()
+        );
+        assert_eq!(
+            normalize_destination_ip("::1".parse().unwrap()),
+            "::1".parse::<IpAddr>().unwrap()
+        );
+        assert_eq!(
+            normalize_destination_ip("::".parse().unwrap()),
+            "::".parse::<IpAddr>().unwrap()
+        );
+        assert_eq!(
+            normalize_destination_ip("::192.0.2.1".parse().unwrap()),
+            "::192.0.2.1".parse::<IpAddr>().unwrap()
+        );
+        assert_eq!(
+            normalize_destination_ip("2001:db8::1".parse().unwrap()),
+            "2001:db8::1".parse::<IpAddr>().unwrap()
+        );
+        assert_eq!(
+            normalize_destination_ip("127.0.0.1".parse().unwrap()),
+            "127.0.0.1".parse::<IpAddr>().unwrap()
+        );
+    }
+
+    #[test]
+    fn socket_send_destination_maps_ipv4_only_for_ipv6_bind() {
+        assert_eq!(
+            socket_send_destination("[::]:0".parse().unwrap(), "127.0.0.1:5000".parse().unwrap()),
+            "[::ffff:127.0.0.1]:5000".parse::<SocketAddr>().unwrap()
+        );
+        assert_eq!(
+            socket_send_destination("[::1]:0".parse().unwrap(), "[::1]:5000".parse().unwrap()),
+            "[::1]:5000".parse::<SocketAddr>().unwrap()
+        );
+        assert_eq!(
+            socket_send_destination(
+                "127.0.0.1:0".parse().unwrap(),
+                "127.0.0.1:5000".parse().unwrap()
+            ),
+            "127.0.0.1:5000".parse::<SocketAddr>().unwrap()
+        );
+    }
+
+    #[tokio::test]
+    async fn ipv6_destination_with_ipv4_bind_is_rejected_before_acknowledgement() {
+        let (relay, mut server, _listener) = pair().await;
+        relay.set_bind_address("127.0.0.1".into()).await;
+        identify(&mut server, MoblinkResult::Ok(Present {})).await;
+        wait_state(&relay, true, false).await;
+
+        let request = MessageToRelay::Request(MessageRequest {
+            id: 1,
+            data: MessageRequestData::StartTunnel(StartTunnelRequest {
+                address: "::1".into(),
+                port: 5000,
+            }),
+        });
+        server
+            .send(Message::Text(
+                serde_json::to_string(&request).unwrap().into(),
+            ))
+            .await
+            .unwrap();
+
+        timeout(Duration::from_secs(3), async {
+            while let Some(frame) = server.next().await {
+                match frame {
+                    Ok(Message::Text(text)) => {
+                        panic!("relay acknowledged IPv6 destination on IPv4 bind: {text}");
+                    }
+                    Ok(Message::Ping(_)) | Ok(Message::Pong(_)) => continue,
+                    Ok(Message::Close(_)) | Err(_) => break,
+                    Ok(_) => continue,
+                }
+            }
+        })
+        .await
+        .expect("relay did not close after IPv4/IPv6 family mismatch");
+
+        wait_state(&relay, false, false).await;
+        relay.stop().await;
+    }
+
+    #[tokio::test]
+    async fn ipv6_loopback_destination_carries_traffic() {
+        let Ok(destination) = UdpSocket::bind("[::1]:0").await else {
+            eprintln!("SKIPPED ipv6_loopback_destination: IPv6 loopback unavailable");
+            return;
+        };
+        let destination_addr = destination.local_addr().unwrap();
+        let streamer_udp = UdpSocket::bind("127.0.0.1:0").await.unwrap();
+
+        let (relay, mut server, _listener) = pair().await;
+        relay.set_bind_address("::1".into()).await;
+        identify(&mut server, MoblinkResult::Ok(Present {})).await;
+        wait_state(&relay, true, false).await;
+
+        for address in ["::1", "[::1]"] {
+            let request = MessageToRelay::Request(MessageRequest {
+                id: 1,
+                data: MessageRequestData::StartTunnel(StartTunnelRequest {
+                    address: address.into(),
+                    port: destination_addr.port(),
+                }),
+            });
+            server
+                .send(Message::Text(
+                    serde_json::to_string(&request).unwrap().into(),
+                ))
+                .await
+                .unwrap();
+            let relay_port = timeout(Duration::from_secs(3), async {
+                loop {
+                    if let Message::Text(text) = server.next().await.unwrap().unwrap() {
+                        let msg: MessageToStreamer = serde_json::from_str(&text).unwrap();
+                        if let MessageToStreamer::Response(resp) = msg
+                            && let ResponseData::StartTunnel(data) = resp.data
+                        {
+                            break data.port;
+                        }
+                    }
+                }
+            })
+            .await
+            .unwrap();
+
+            let mut buf = [0u8; 64];
+            let relay_dest_addr = timeout(Duration::from_secs(3), async {
+                loop {
+                    streamer_udp
+                        .send_to(b"hello-v6", ("127.0.0.1", relay_port))
+                        .await
+                        .unwrap();
+                    if let Ok(Ok((size, from))) =
+                        timeout(Duration::from_millis(100), destination.recv_from(&mut buf)).await
+                        && &buf[..size] == b"hello-v6"
+                    {
+                        break from;
+                    }
+                }
+            })
+            .await
+            .unwrap();
+
+            destination
+                .send_to(b"reply-v6", relay_dest_addr)
+                .await
+                .unwrap();
+            let (size, _) = timeout(Duration::from_secs(2), streamer_udp.recv_from(&mut buf))
+                .await
+                .unwrap()
+                .unwrap();
+            assert_eq!(&buf[..size], b"reply-v6");
+        }
+
+        eprintln!("EXECUTED ipv6_loopback_destination_carries_traffic");
+        relay.stop().await;
+    }
+
+    #[tokio::test]
+    async fn dual_stack_bind_carries_ipv4_traffic() {
+        let Ok(probe) = UdpSocket::bind("[::]:0").await else {
+            eprintln!("SKIPPED dual_stack_bind: IPv6 dual-stack unavailable");
+            return;
+        };
+        drop(probe);
+
+        let destination = UdpSocket::bind("127.0.0.1:0").await.unwrap();
+        let destination_addr = destination.local_addr().unwrap();
+        let streamer_udp = UdpSocket::bind("127.0.0.1:0").await.unwrap();
+
+        let (relay, mut server, _listener) = pair().await;
+        relay.set_bind_address("::".into()).await;
+        identify(&mut server, MoblinkResult::Ok(Present {})).await;
+        wait_state(&relay, true, false).await;
+
+        let request = MessageToRelay::Request(MessageRequest {
+            id: 1,
+            data: MessageRequestData::StartTunnel(StartTunnelRequest {
+                address: destination_addr.ip().to_string(),
+                port: destination_addr.port(),
+            }),
+        });
+        server
+            .send(Message::Text(
+                serde_json::to_string(&request).unwrap().into(),
+            ))
+            .await
+            .unwrap();
+        let relay_port = timeout(Duration::from_secs(3), async {
+            loop {
+                if let Message::Text(text) = server.next().await.unwrap().unwrap() {
+                    let msg: MessageToStreamer = serde_json::from_str(&text).unwrap();
+                    if let MessageToStreamer::Response(resp) = msg
+                        && let ResponseData::StartTunnel(data) = resp.data
+                    {
+                        break data.port;
+                    }
+                }
+            }
+        })
+        .await
+        .unwrap();
+
+        let mut buf = [0u8; 64];
+        let relay_dest_addr = timeout(Duration::from_secs(3), async {
+            loop {
+                streamer_udp
+                    .send_to(b"hello-dual", ("127.0.0.1", relay_port))
+                    .await
+                    .unwrap();
+                if let Ok(Ok((size, from))) =
+                    timeout(Duration::from_millis(100), destination.recv_from(&mut buf)).await
+                    && &buf[..size] == b"hello-dual"
+                {
+                    break from;
+                }
+            }
+        })
+        .await
+        .unwrap();
+
+        destination
+            .send_to(b"reply-dual", relay_dest_addr)
+            .await
+            .unwrap();
+        let (size, _) = timeout(Duration::from_secs(2), streamer_udp.recv_from(&mut buf))
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(&buf[..size], b"reply-dual");
+
+        eprintln!("EXECUTED dual_stack_bind_carries_ipv4_traffic");
+        relay.stop().await;
+    }
+}
+
+fn normalize_destination_ip(ip: IpAddr) -> IpAddr {
+    match ip {
+        IpAddr::V4(v4) => IpAddr::V4(v4),
+        IpAddr::V6(v6) => {
+            // If it’s an IPv4-mapped IPv6 like ::ffff:x.x.x.x, convert to real IPv4.
+            if let Some(mapped_v4) = v6.to_ipv4_mapped() {
+                IpAddr::V4(mapped_v4)
+            } else {
+                // Otherwise, keep it as IPv6.
+                IpAddr::V6(v6)
+            }
+        }
+    }
+}
+
+fn socket_send_destination(local_bind: SocketAddr, destination: SocketAddr) -> SocketAddr {
+    match (local_bind, destination) {
+        (SocketAddr::V6(_), SocketAddr::V4(v4)) => {
+            SocketAddr::new(IpAddr::V6(v4.ip().to_ipv6_mapped()), v4.port())
+        }
+        _ => destination,
+    }
 }
 
 async fn relay_one_packet_from_destination_to_streamer(
@@ -927,6 +1189,7 @@ async fn create_dual_stack_udp_socket(
             socket.set_only_v6(false)?;
 
             // Bind the socket
+            socket.set_nonblocking(true)?;
             socket.bind(&socket2::SockAddr::from(addr))?;
 
             // Convert to a tokio UdpSocket
