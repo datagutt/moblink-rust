@@ -82,6 +82,8 @@ struct Relay {
     challenge: String,
     salt: String,
     identified: bool,
+    next_request_id: u32,
+    pending_start_tunnel_id: Option<u32>,
     relay_id: Uuid,
     relay_name: String,
     relay_tunnel_port: Option<u16>,
@@ -90,6 +92,8 @@ struct Relay {
     tun_receiver: Option<JoinHandle<()>>,
     unique_index: u32,
     pong_received: bool,
+    #[cfg(test)]
+    tunnel_create_attempts: usize,
 }
 
 impl Relay {
@@ -109,6 +113,8 @@ impl Relay {
                 challenge: String::new(),
                 salt: String::new(),
                 identified: false,
+                next_request_id: 1,
+                pending_start_tunnel_id: None,
                 relay_id: Uuid::new_v4(),
                 relay_name: "".into(),
                 relay_tunnel_port: None,
@@ -117,6 +123,8 @@ impl Relay {
                 tun_receiver: None,
                 unique_index,
                 pong_received: true,
+                #[cfg(test)]
+                tunnel_create_attempts: 0,
             })
         })
     }
@@ -224,6 +232,9 @@ impl Relay {
     }
 
     async fn handle_message_identify(&mut self, identify: Identify) -> Result<(), AnyError> {
+        if self.identified {
+            return Err("Relay already identified".into());
+        }
         let Some(streamer) = self.streamer.upgrade() else {
             return Err("No streamer".into());
         };
@@ -250,8 +261,41 @@ impl Relay {
     }
 
     async fn handle_message_response(&mut self, response: MessageResponse) -> Result<(), AnyError> {
+        if !self.identified {
+            return Err("Received response before identification".into());
+        }
+        if !matches!(response.result, MoblinkResult::Ok(_)) {
+            if self.pending_start_tunnel_id == Some(response.id) {
+                self.pending_start_tunnel_id = None;
+                return Err(format!(
+                    "Relay rejected startTunnel request {}: {:?}",
+                    response.id, response.result
+                )
+                .into());
+            }
+            info!(
+                "Ignoring non-ok response (id={}): {:?}",
+                response.id, response.result
+            );
+            return Ok(());
+        }
         match response.data {
             ResponseData::StartTunnel(data) => {
+                if self.pending_start_tunnel_id != Some(response.id) {
+                    info!(
+                        "Ignoring unexpected startTunnel response (id={}, expected={:?})",
+                        response.id, self.pending_start_tunnel_id
+                    );
+                    return Ok(());
+                }
+                if data.port == 0 {
+                    self.pending_start_tunnel_id = None;
+                    return Err("Relay returned invalid tunnel port 0".into());
+                }
+                self.pending_start_tunnel_id = None;
+                if self.relay_tunnel_port.is_some() {
+                    self.tunnel_destroyed().await;
+                }
                 self.relay_tunnel_port = Some(data.port);
                 self.tunnel_created().await?;
             }
@@ -263,6 +307,10 @@ impl Relay {
     }
 
     async fn tunnel_created(&mut self) -> Result<(), AnyError> {
+        #[cfg(test)]
+        {
+            self.tunnel_create_attempts += 1;
+        }
         let Some(relay_tunnel_port) = self.relay_tunnel_port else {
             return Ok(());
         };
@@ -278,6 +326,7 @@ impl Relay {
     }
 
     async fn tunnel_destroyed(&mut self) {
+        self.pending_start_tunnel_id = None;
         let Some(relay_tunnel_port) = self.relay_tunnel_port.take() else {
             return;
         };
@@ -598,8 +647,9 @@ impl Relay {
     async fn start_handshake(&mut self) {
         self.challenge = random_string();
         self.salt = random_string();
-        self.send_hello().await;
         self.identified = false;
+        self.pending_start_tunnel_id = None;
+        self.send_hello().await;
     }
 
     async fn start_tunnel(
@@ -613,15 +663,22 @@ impl Relay {
         if destination_address.is_empty() {
             return Err("Destination address not available".into());
         }
+        let request_id = self.next_request_id;
+        self.next_request_id = self.next_request_id.wrapping_add(1).max(1);
         let start_tunnel = StartTunnelRequest {
             address: destination_address.to_string(),
             port: destination_port,
         };
         let request = MessageRequest {
-            id: 1,
+            id: request_id,
             data: MessageRequestData::StartTunnel(start_tunnel),
         };
-        self.send(MessageToRelay::Request(request)).await
+        self.pending_start_tunnel_id = Some(request_id);
+        if let Err(error) = self.send(MessageToRelay::Request(request)).await {
+            self.pending_start_tunnel_id = None;
+            return Err(error);
+        }
+        Ok(())
     }
 
     async fn send_hello(&mut self) {
@@ -935,4 +992,343 @@ fn parse_tun_ip_network(network: &str) -> Result<Ipv4Network, AnyError> {
         return Err(format!("TUN IP network too big ({} > 256)", network.size()).into());
     }
     Ok(network)
+}
+
+#[cfg(test)]
+mod tests {
+    use tokio_tungstenite::{MaybeTlsStream, connect_async};
+
+    use super::*;
+    use crate::protocol::StartTunnelResponseData;
+
+    const TEST_PASSWORD: &str = "streamer-test-password";
+
+    async fn test_pair() -> (
+        Arc<Mutex<StreamerInner>>,
+        Arc<Mutex<Relay>>,
+        WebSocketStream<MaybeTlsStream<TcpStream>>,
+    ) {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let streamer = StreamerInner::new(StreamerConfig {
+            id: "test-streamer".into(),
+            name: "test-streamer".into(),
+            address: "127.0.0.1".into(),
+            port: addr.port(),
+            tun_ip_network: "10.200.0.0/24".into(),
+            password: TEST_PASSWORD.into(),
+            destination_address: "127.0.0.1".into(),
+            destination_port: 5000,
+            belabox: false,
+            belabox_config: PathBuf::new(),
+        })
+        .unwrap();
+
+        let (server_ws, client_ws) = tokio::join!(
+            async {
+                let (stream, peer) = listener.accept().await.unwrap();
+                (tokio_tungstenite::accept_async(stream).await.unwrap(), peer)
+            },
+            async {
+                let (ws, _) = connect_async(format!("ws://{addr}")).await.unwrap();
+                ws
+            }
+        );
+
+        let (writer, _reader) = server_ws.0.split();
+        let relay = Relay::new(
+            Arc::downgrade(&streamer),
+            server_ws.1,
+            writer,
+            "10.200.0.1".into(),
+            1,
+        );
+        relay.lock().await.start_handshake().await;
+        (streamer, relay, client_ws)
+    }
+
+    async fn read_text(ws: &mut WebSocketStream<MaybeTlsStream<TcpStream>>) -> MessageToRelay {
+        let frame = tokio::time::timeout(Duration::from_secs(2), ws.next())
+            .await
+            .unwrap()
+            .unwrap()
+            .unwrap();
+        let Message::Text(text) = frame else {
+            panic!("expected text frame, got {frame:?}");
+        };
+        serde_json::from_str(&text).unwrap()
+    }
+
+    async fn authenticate_relay(
+        relay: &Arc<Mutex<Relay>>,
+        client_ws: &mut WebSocketStream<MaybeTlsStream<TcpStream>>,
+    ) -> u32 {
+        let MessageToRelay::Hello(hello) = read_text(client_ws).await else {
+            panic!("expected hello");
+        };
+        let auth = calculate_authentication(
+            TEST_PASSWORD,
+            &hello.authentication.salt,
+            &hello.authentication.challenge,
+        );
+        relay
+            .lock()
+            .await
+            .handle_message(MessageToStreamer::Identify(Identify {
+                id: Uuid::new_v4(),
+                name: "relay-1".into(),
+                authentication: auth,
+            }))
+            .await
+            .unwrap();
+        let MessageToRelay::Identified(identified) = read_text(client_ws).await else {
+            panic!("expected identified");
+        };
+        assert!(matches!(identified.result, MoblinkResult::Ok(_)));
+        let MessageToRelay::Request(request) = read_text(client_ws).await else {
+            panic!("expected startTunnel request");
+        };
+        assert!(matches!(request.data, MessageRequestData::StartTunnel(_)));
+        request.id
+    }
+
+    #[tokio::test]
+    async fn unauthenticated_start_tunnel_response_is_rejected() {
+        let (streamer, relay, mut client_ws) = test_pair().await;
+        let _ = read_text(&mut client_ws).await;
+
+        for (id, result) in [
+            (999, MoblinkResult::WrongPassword(Present {})),
+            (1, MoblinkResult::Ok(Present {})),
+        ] {
+            let err = relay
+                .lock()
+                .await
+                .handle_message(MessageToStreamer::Response(MessageResponse {
+                    id,
+                    result,
+                    data: ResponseData::StartTunnel(StartTunnelResponseData { port: 44444 }),
+                }))
+                .await
+                .unwrap_err();
+            assert!(err.to_string().contains("before identification"), "{err}");
+            let guard = relay.lock().await;
+            assert!(!guard.identified);
+            assert!(guard.relay_tunnel_port.is_none());
+        }
+
+        streamer.lock().await.service_daemon.shutdown().ok();
+    }
+
+    #[tokio::test]
+    async fn authenticated_non_ok_start_tunnel_response_returns_error() {
+        let (streamer, relay, mut client_ws) = test_pair().await;
+        let request_id = authenticate_relay(&relay, &mut client_ws).await;
+        assert_eq!(request_id, 1);
+
+        // An unrelated non-ok response is ignored and keeps the pending request.
+        relay
+            .lock()
+            .await
+            .handle_message(MessageToStreamer::Response(MessageResponse {
+                id: request_id + 50,
+                result: MoblinkResult::WrongPassword(Present {}),
+                data: ResponseData::StartTunnel(StartTunnelResponseData { port: 44444 }),
+            }))
+            .await
+            .unwrap();
+        assert_eq!(relay.lock().await.pending_start_tunnel_id, Some(request_id));
+
+        // A non-ok reply to the pending startTunnel closes the connection so
+        // the relay can reconnect instead of staying idle without a tunnel.
+        let err = relay
+            .lock()
+            .await
+            .handle_message(MessageToStreamer::Response(MessageResponse {
+                id: request_id,
+                result: MoblinkResult::WrongPassword(Present {}),
+                data: ResponseData::StartTunnel(StartTunnelResponseData { port: 44444 }),
+            }))
+            .await
+            .unwrap_err();
+        assert!(err.to_string().contains("rejected startTunnel"), "{err}");
+
+        let guard = relay.lock().await;
+        assert!(guard.relay_tunnel_port.is_none());
+        assert!(guard.pending_start_tunnel_id.is_none());
+        assert_eq!(guard.tunnel_create_attempts, 0);
+        drop(guard);
+        streamer.lock().await.service_daemon.shutdown().ok();
+    }
+
+    #[tokio::test]
+    async fn authenticated_wrong_id_response_is_ignored_and_keeps_pending_request() {
+        let (streamer, relay, mut client_ws) = test_pair().await;
+        let request_id = authenticate_relay(&relay, &mut client_ws).await;
+
+        relay
+            .lock()
+            .await
+            .handle_message(MessageToStreamer::Response(MessageResponse {
+                id: request_id + 100,
+                result: MoblinkResult::Ok(Present {}),
+                data: ResponseData::StartTunnel(StartTunnelResponseData { port: 44444 }),
+            }))
+            .await
+            .unwrap();
+
+        let guard = relay.lock().await;
+        assert!(guard.relay_tunnel_port.is_none());
+        assert_eq!(guard.pending_start_tunnel_id, Some(request_id));
+        drop(guard);
+        streamer.lock().await.service_daemon.shutdown().ok();
+    }
+
+    #[tokio::test]
+    async fn authenticated_zero_port_response_is_rejected() {
+        let (streamer, relay, mut client_ws) = test_pair().await;
+        let request_id = authenticate_relay(&relay, &mut client_ws).await;
+
+        let err = relay
+            .lock()
+            .await
+            .handle_message(MessageToStreamer::Response(MessageResponse {
+                id: request_id,
+                result: MoblinkResult::Ok(Present {}),
+                data: ResponseData::StartTunnel(StartTunnelResponseData { port: 0 }),
+            }))
+            .await
+            .unwrap_err();
+        assert!(err.to_string().contains("port 0"), "{err}");
+
+        let guard = relay.lock().await;
+        assert!(guard.relay_tunnel_port.is_none());
+        assert!(guard.pending_start_tunnel_id.is_none());
+        drop(guard);
+        streamer.lock().await.service_daemon.shutdown().ok();
+    }
+
+    #[tokio::test]
+    async fn duplicate_identify_after_authentication_is_rejected() {
+        let (streamer, relay, mut client_ws) = test_pair().await;
+        let _ = authenticate_relay(&relay, &mut client_ws).await;
+
+        let err = relay
+            .lock()
+            .await
+            .handle_message(MessageToStreamer::Identify(Identify {
+                id: Uuid::new_v4(),
+                name: "relay-2".into(),
+                authentication: "anything".into(),
+            }))
+            .await
+            .unwrap_err();
+        assert!(err.to_string().contains("already identified"), "{err}");
+
+        streamer.lock().await.service_daemon.shutdown().ok();
+    }
+
+    #[tokio::test]
+    async fn start_tunnel_increments_request_ids_and_ignores_stale_reply() {
+        let (streamer, relay, mut client_ws) = test_pair().await;
+        let first_id = authenticate_relay(&relay, &mut client_ws).await;
+        assert_eq!(first_id, 1);
+
+        {
+            let mut guard = relay.lock().await;
+            guard.tunnel_destroyed().await;
+            guard.start_tunnel("127.0.0.1", 5001).await.unwrap();
+        }
+        let MessageToRelay::Request(second_request) = read_text(&mut client_ws).await else {
+            panic!("expected second startTunnel request");
+        };
+        assert_eq!(second_request.id, 2);
+
+        relay
+            .lock()
+            .await
+            .handle_message(MessageToStreamer::Response(MessageResponse {
+                id: first_id,
+                result: MoblinkResult::Ok(Present {}),
+                data: ResponseData::StartTunnel(StartTunnelResponseData { port: 44444 }),
+            }))
+            .await
+            .unwrap();
+
+        let guard = relay.lock().await;
+        assert!(guard.relay_tunnel_port.is_none());
+        assert_eq!(guard.pending_start_tunnel_id, Some(2));
+        drop(guard);
+        streamer.lock().await.service_daemon.shutdown().ok();
+    }
+
+    #[tokio::test]
+    async fn live_websocket_closes_on_unauthenticated_start_tunnel_response() {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let streamer = StreamerInner::new(StreamerConfig {
+            id: "test-streamer".into(),
+            name: "test-streamer".into(),
+            address: "127.0.0.1".into(),
+            port: addr.port(),
+            tun_ip_network: "10.200.1.0/24".into(),
+            password: TEST_PASSWORD.into(),
+            destination_address: "127.0.0.1".into(),
+            destination_port: 5000,
+            belabox: false,
+            belabox_config: PathBuf::new(),
+        })
+        .unwrap();
+
+        let accept = {
+            let streamer = streamer.clone();
+            tokio::spawn(async move {
+                let (stream, peer) = listener.accept().await.unwrap();
+                streamer
+                    .lock()
+                    .await
+                    .handle_relay_connection(stream, peer)
+                    .await;
+            })
+        };
+
+        let (mut client_ws, _) = connect_async(format!("ws://{addr}")).await.unwrap();
+        accept.await.unwrap();
+        let relay = streamer.lock().await.relays[0].clone();
+
+        let MessageToRelay::Hello(_) = read_text(&mut client_ws).await else {
+            panic!("expected hello");
+        };
+
+        let unsolicited = serde_json::json!({
+            "response": {
+                "id": 999,
+                "result": { "wrongPassword": {} },
+                "data": { "startTunnel": { "port": 44444 } }
+            }
+        });
+        client_ws
+            .send(Message::Text(unsolicited.to_string().into()))
+            .await
+            .unwrap();
+
+        tokio::time::timeout(Duration::from_secs(2), async {
+            while !streamer.lock().await.relays.is_empty() {
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+        })
+        .await
+        .expect("streamer did not drop unauthenticated relay");
+
+        let guard = relay.lock().await;
+        assert!(!guard.identified);
+        assert!(guard.relay_tunnel_port.is_none());
+        assert_eq!(
+            guard.tunnel_create_attempts, 0,
+            "unauthenticated response must be rejected before tunnel setup"
+        );
+        drop(guard);
+
+        streamer.lock().await.service_daemon.shutdown().ok();
+    }
 }
