@@ -15,8 +15,8 @@ use notify::{self, EventKind, Watcher};
 use packet::{Builder as _, Packet, ip, udp};
 use tokio::net::{TcpListener, TcpStream, UdpSocket};
 use tokio::select;
-use tokio::sync::Mutex;
 use tokio::sync::mpsc::{Receiver, Sender, channel};
+use tokio::sync::{Mutex, Semaphore};
 use tokio::task::JoinHandle;
 use tokio_tungstenite::WebSocketStream;
 use tokio_tungstenite::tungstenite::Message;
@@ -32,6 +32,9 @@ use crate::protocol::{
 };
 use crate::utils::{AnyError, execute_command, random_string, resolve_host};
 use crate::{MDNS_SERVICE_TYPE, belaui};
+
+const HANDSHAKE_TIMEOUT: Duration = Duration::from_secs(10);
+const MAX_PENDING_HANDSHAKES: usize = 32;
 
 type WebSocketWriter = SplitSink<WebSocketStream<TcpStream>, Message>;
 type WebSocketReader = SplitStream<WebSocketStream<TcpStream>>;
@@ -796,25 +799,39 @@ impl StreamerInner {
     async fn start_relay_listener(
         &mut self,
     ) -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
+        self.start_relay_listener_with(HANDSHAKE_TIMEOUT, MAX_PENDING_HANDSHAKES)
+            .await
+    }
+
+    async fn start_relay_listener_with(
+        &mut self,
+        handshake_timeout: Duration,
+        max_pending_handshakes: usize,
+    ) -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
         let listener_address = format!("{}:{}", self.address, self.port);
         let listener = TcpListener::bind(&listener_address).await?;
         info!("WebSocket server listening on '{}'", listener_address);
         let streamer = self.me.clone();
+        let pending = Arc::new(Semaphore::new(max_pending_handshakes));
 
         tokio::spawn(async move {
             while let Ok((tcp_stream, relay_address)) = listener.accept().await {
-                match streamer.upgrade() {
-                    Some(streamer) => {
-                        streamer
-                            .lock()
-                            .await
-                            .handle_relay_connection(tcp_stream, relay_address)
-                            .await;
-                    }
-                    _ => {
-                        break;
-                    }
+                if streamer.strong_count() == 0 {
+                    break;
                 }
+                let Ok(permit) = pending.clone().try_acquire_owned() else {
+                    error!(
+                        "Too many pending relay handshakes, dropping {}",
+                        relay_address
+                    );
+                    continue;
+                };
+                let streamer = streamer.clone();
+                tokio::spawn(async move {
+                    let _permit = permit;
+                    Self::accept_relay(streamer, tcp_stream, relay_address, handshake_timeout)
+                        .await;
+                });
             }
         });
 
@@ -925,32 +942,55 @@ impl StreamerInner {
         Ok(service_info)
     }
 
-    async fn handle_relay_connection(&mut self, tcp_stream: TcpStream, relay_address: SocketAddr) {
-        match tokio_tungstenite::accept_async(tcp_stream).await {
-            Ok(websocket_stream) => {
-                info!("Relay connected: {}", relay_address);
-                let (writer, reader) = websocket_stream.split();
-                let Some(unique_index) = self.unique_indexes.pop() else {
-                    return;
-                };
-                let Some(tun_ip_address) = self.tun_ip_network.nth(unique_index) else {
-                    self.unique_indexes.insert(0, unique_index);
-                    return;
-                };
-                let relay = Relay::new(
-                    self.me.clone(),
-                    relay_address,
-                    writer,
-                    tun_ip_address.to_string(),
-                    unique_index,
-                );
-                relay.lock().await.start(reader);
-                self.add_relay(relay);
+    async fn accept_relay(
+        streamer: Weak<Mutex<Self>>,
+        tcp_stream: TcpStream,
+        relay_address: SocketAddr,
+        handshake_timeout: Duration,
+    ) {
+        match tokio::time::timeout(
+            handshake_timeout,
+            tokio_tungstenite::accept_async(tcp_stream),
+        )
+        .await
+        {
+            Ok(Ok(websocket_stream)) => {
+                if let Some(streamer) = streamer.upgrade() {
+                    streamer
+                        .lock()
+                        .await
+                        .handle_relay_connection(websocket_stream, relay_address)
+                        .await;
+                }
             }
-            Err(error) => {
-                error!("Relay websocket handshake failed with: {}", error);
-            }
+            Ok(Err(error)) => error!("Relay websocket handshake failed with: {}", error),
+            Err(_) => error!("Relay websocket handshake timed out: {}", relay_address),
         }
+    }
+
+    async fn handle_relay_connection(
+        &mut self,
+        websocket_stream: WebSocketStream<TcpStream>,
+        relay_address: SocketAddr,
+    ) {
+        info!("Relay connected: {}", relay_address);
+        let (writer, reader) = websocket_stream.split();
+        let Some(unique_index) = self.unique_indexes.pop() else {
+            return;
+        };
+        let Some(tun_ip_address) = self.tun_ip_network.nth(unique_index) else {
+            self.unique_indexes.insert(0, unique_index);
+            return;
+        };
+        let relay = Relay::new(
+            self.me.clone(),
+            relay_address,
+            writer,
+            tun_ip_address.to_string(),
+            unique_index,
+        );
+        relay.lock().await.start(reader);
+        self.add_relay(relay);
     }
 
     fn add_relay(&mut self, relay: Arc<Mutex<Relay>>) {
@@ -1281,14 +1321,10 @@ mod tests {
         .unwrap();
 
         let accept = {
-            let streamer = streamer.clone();
+            let streamer = Arc::downgrade(&streamer);
             tokio::spawn(async move {
                 let (stream, peer) = listener.accept().await.unwrap();
-                streamer
-                    .lock()
-                    .await
-                    .handle_relay_connection(stream, peer)
-                    .await;
+                StreamerInner::accept_relay(streamer, stream, peer, HANDSHAKE_TIMEOUT).await;
             })
         };
 
@@ -1329,6 +1365,156 @@ mod tests {
         );
         drop(guard);
 
+        streamer.lock().await.service_daemon.shutdown().ok();
+    }
+
+    #[tokio::test]
+    async fn silent_tcp_connection_does_not_block_other_relays() {
+        let temp_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let port = temp_listener.local_addr().unwrap().port();
+        drop(temp_listener);
+
+        let streamer = StreamerInner::new(StreamerConfig {
+            id: "test-streamer".into(),
+            name: "test-streamer".into(),
+            address: "127.0.0.1".into(),
+            port,
+            tun_ip_network: "10.200.2.0/24".into(),
+            password: TEST_PASSWORD.into(),
+            destination_address: "127.0.0.1".into(),
+            destination_port: 5000,
+            belabox: false,
+            belabox_config: PathBuf::new(),
+        })
+        .unwrap();
+        streamer.lock().await.start_relay_listener().await.unwrap();
+
+        let _silent = TcpStream::connect(("127.0.0.1", port)).await.unwrap();
+        tokio::time::sleep(Duration::from_millis(50)).await;
+
+        let (mut client_ws, _) = tokio::time::timeout(
+            Duration::from_secs(2),
+            connect_async(format!("ws://127.0.0.1:{port}")),
+        )
+        .await
+        .expect("silent TCP connection blocked a second relay handshake")
+        .unwrap();
+        let MessageToRelay::Hello(_) = read_text(&mut client_ws).await else {
+            panic!("expected hello");
+        };
+
+        drop(client_ws);
+        streamer.lock().await.service_daemon.shutdown().ok();
+    }
+
+    #[tokio::test]
+    async fn stalled_handshake_times_out_without_locking_streamer() {
+        use tokio::io::AsyncReadExt;
+
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let streamer = StreamerInner::new(StreamerConfig {
+            id: "test-streamer".into(),
+            name: "test-streamer".into(),
+            address: "127.0.0.1".into(),
+            port: addr.port(),
+            tun_ip_network: "10.200.3.0/24".into(),
+            password: TEST_PASSWORD.into(),
+            destination_address: "127.0.0.1".into(),
+            destination_port: 5000,
+            belabox: false,
+            belabox_config: PathBuf::new(),
+        })
+        .unwrap();
+
+        let mut silent_client = TcpStream::connect(addr).await.unwrap();
+        let (server_stream, peer) = listener.accept().await.unwrap();
+
+        let task = tokio::spawn(StreamerInner::accept_relay(
+            Arc::downgrade(&streamer),
+            server_stream,
+            peer,
+            Duration::from_millis(100),
+        ));
+
+        tokio::time::sleep(Duration::from_millis(20)).await;
+        assert!(
+            streamer.try_lock().is_ok(),
+            "streamer mutex must not be held during the websocket handshake"
+        );
+
+        tokio::time::timeout(Duration::from_secs(2), task)
+            .await
+            .expect("stalled handshake did not time out")
+            .unwrap();
+
+        let mut buf = [0u8; 16];
+        let n = tokio::time::timeout(Duration::from_secs(1), silent_client.read(&mut buf))
+            .await
+            .expect("timed-out handshake did not close the socket")
+            .unwrap();
+        assert_eq!(n, 0, "expected EOF after handshake timeout");
+        assert!(streamer.lock().await.relays.is_empty());
+
+        streamer.lock().await.service_daemon.shutdown().ok();
+    }
+
+    #[tokio::test]
+    async fn pending_handshake_limit_drops_excess_and_recovers_permits() {
+        use tokio::io::AsyncReadExt;
+
+        let temp_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let port = temp_listener.local_addr().unwrap().port();
+        drop(temp_listener);
+
+        let streamer = StreamerInner::new(StreamerConfig {
+            id: "test-streamer".into(),
+            name: "test-streamer".into(),
+            address: "127.0.0.1".into(),
+            port,
+            tun_ip_network: "10.200.4.0/24".into(),
+            password: TEST_PASSWORD.into(),
+            destination_address: "127.0.0.1".into(),
+            destination_port: 5000,
+            belabox: false,
+            belabox_config: PathBuf::new(),
+        })
+        .unwrap();
+        streamer
+            .lock()
+            .await
+            .start_relay_listener_with(Duration::from_millis(500), 2)
+            .await
+            .unwrap();
+
+        // Fill both pending-handshake slots with silent connections.
+        let _silent1 = TcpStream::connect(("127.0.0.1", port)).await.unwrap();
+        let _silent2 = TcpStream::connect(("127.0.0.1", port)).await.unwrap();
+        tokio::time::sleep(Duration::from_millis(40)).await;
+
+        // A third connection must be dropped well before the 500 ms handshake timeout.
+        let mut excess = TcpStream::connect(("127.0.0.1", port)).await.unwrap();
+        let mut buf = [0u8; 16];
+        let n = tokio::time::timeout(Duration::from_millis(150), excess.read(&mut buf))
+            .await
+            .expect("excess connection was not dropped before handshake timeout")
+            .unwrap();
+        assert_eq!(n, 0, "expected immediate EOF for excess connection");
+
+        // After the stalled handshakes time out, permits must be released.
+        tokio::time::sleep(Duration::from_millis(550)).await;
+        let (mut client_ws, _) = tokio::time::timeout(
+            Duration::from_secs(2),
+            connect_async(format!("ws://127.0.0.1:{port}")),
+        )
+        .await
+        .expect("handshake permits were not recovered after timeout")
+        .unwrap();
+        let MessageToRelay::Hello(_) = read_text(&mut client_ws).await else {
+            panic!("expected hello after permit recovery");
+        };
+
+        drop(client_ws);
         streamer.lock().await.service_daemon.shutdown().ok();
     }
 }
